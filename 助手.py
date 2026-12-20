@@ -104,8 +104,9 @@ GUARD="""location.origin==='https://www.zhipin.com' && location.pathname==='/web
  && !/安全验证|请完成验证|访问过于频繁|登录后查看职位/.test(document.body.innerText)"""
 CARDS="""Array.from(document.querySelectorAll('.rec-job-list .job-card-box'),e=>[...['.boss-name','.job-name','.company-location'].map(s=>e.querySelector(s)?.innerText.trim()||''),e.querySelector('a.job-name')?.pathname])"""
 QUERY="""new URLSearchParams(location.search).get('query')"""
+PAGE="""document.querySelector('.page-jobs-main')?.__vue__?.pageVo?.page"""
 def read_page():
-    state=js("("+GUARD+") && ["+QUERY+",document.querySelector('input.input')?.value,"+CARDS+",scrollY,document.visibilityState]")
+    state=js("("+GUARD+") && ["+QUERY+",document.querySelector('input.input')?.value,"+CARDS+",scrollY,document.visibilityState,"+PAGE+"]")
     if not state: raise RuntimeError('请检查职位页、全国、实习、登录或验证提示')
     return state
 
@@ -122,10 +123,41 @@ def search(q):
         if name==field==q and batch and batch!=before: return
     raise RuntimeError('未确认新搜索结果，停止')
 
-def move(i):
-    root=cdp('DOM.getDocument',depth=0)['root']['nodeId']
-    nodes=cdp('DOM.querySelectorAll',nodeId=root,selector='.rec-job-list .job-card-box')['nodeIds']
-    cdp('DOM.scrollIntoViewIfNeeded',nodeId=nodes[i])
+def next_batch(q,target,page,seen,scroll):
+    if current_tab()['targetId']!=target: raise RuntimeError('标签已变')
+    if scroll:
+        root=cdp('DOM.getDocument',depth=0)['root']['nodeId']
+        nodes=cdp('DOM.querySelectorAll',nodeId=root,selector='.rec-job-list .job-card-box')['nodeIds']
+        cdp('DOM.scrollIntoViewIfNeeded',nodeId=nodes[-1])
+    else:
+        # Boss Helper: /web/geek/jobs 使用 searchJobAction 或 onSearch。
+        status=js("""(()=>{
+          const [q,page]="""+json.dumps([q,page])+""";
+          if (!("""+GUARD+""") || new URLSearchParams(location.search).get('query')!==q ||
+              document.querySelector('input.input')?.value!==q) return '筛选条件变化';
+          const vm=document.querySelector('.page-jobs-main')?.__vue__;
+          if (!Number.isSafeInteger(page) || page<1 || vm?.pageVo?.page!==page)
+            return '页码不可用或已变化';
+          if (vm.hasMore===false) return '到底';
+          const fn=[vm.searchJobAction,vm.onSearch].find(f=>typeof f==='function');
+          if (!fn) return '当前页面不支持主动翻页';
+          fn.call(vm,page+1);
+          return '已触发';
+        })()""")
+        if status=='到底': return None
+        if status!='已触发': raise RuntimeError(status)
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        time.sleep(1)
+        if current_tab()['targetId']!=target: raise RuntimeError('标签已变')
+        state=read_page()
+        name,field,batch,_,_,now=state
+        if name!=q or field!=q: raise RuntimeError('关键词变化')
+        if not scroll and now not in (page,page+1): raise RuntimeError('页码异常变化')
+        if (scroll or now==page+1) and all(all(r[:2]) for r in batch) and any(r[3] and r[3] not in seen for r in batch):
+            return state
+    if scroll: return state
+    raise RuntimeError(f'等待 10 秒未确认翻页新增，页码 {page} → {now}，未确认到底')
 
 def get_jd(path,title):
     clicked=js("""(()=>{if(!("""+GUARD+"""))return false;
@@ -147,9 +179,9 @@ def online(db,sent,opt):
     if len(tabs)!=1: raise RuntimeError('需要唯一一个已打开的 BOSS 职位搜索页')
     target=tabs[0]['targetId']
     if current_tab()['targetId']!=target: switch_tab(tabs[0])
-    run=time.strftime('%Y%m%d-%H%M%S')
+    run=time.strftime('%Y%m%d-%H%M%S')+f'-{time.time_ns()%1000000000:09d}'
     def log(**info):
-        event=dict(run=run,关键词=q,**info)
+        event=dict(run=run,关键词=q,方式='滚动' if opt['scroll'] else '主动翻页',**info)
         print(event,flush=True)
         with (BASE/'批次.jsonl').open('a',encoding='utf8') as f:
             print(json.dumps(dict(event,链接=paths),ensure_ascii=False),file=f)
@@ -158,12 +190,13 @@ def online(db,sent,opt):
         paths=[]
         try:
             search(q)
+            state=read_page()
             for step in range(opt['limit']):
-                name,field,batch,y,vis=read_page()
+                name,field,batch,y,vis,page=state
                 if name!=q or field!=q or not batch: raise RuntimeError('页面已变或空列表')
                 paths=[r[3] for r in batch]
-                if not all(re.fullmatch(r'/job_detail/[\w-]+\.html',p or '') for p in paths):
-                    raise RuntimeError('卡片链接不完整')
+                if not all(c and j and re.fullmatch(r'/job_detail/[\w-]+\.html',p or '') for c,j,_,p in batch):
+                    raise RuntimeError('卡片公司、职位或链接不完整')
                 # Boss Helper executeAll: seenJobs / hasNewJobs，首个无新增批即停
                 new=[p for p in dict.fromkeys(paths) if p not in seen]
                 seen.update(paths)
@@ -171,12 +204,13 @@ def online(db,sent,opt):
                 save(db,sent)
                 stop='无新增，未确认到底' if not new else ('批次上限，未确认到底' if step+1==opt['limit'] else '')
                 log(批=step+1,卡片=len(batch),词内新增=len(new),词内累计=len(seen),库新增=added,
-                    同页第16个=step>0 and len(seen)>=16 and len(seen)-len(new)<16,
-                    位置=y,可见性=vis,停止=stop)
+                    翻页跨过=[n for n in (16,31,46) if step and len(seen)-len(new)<n<=len(seen)],
+                    位置=y,可见性=vis,页码=page,停止=stop)
                 if stop: break
-                if current_tab()['targetId']!=target: raise RuntimeError('标签已变')
-                move(-1)
-                time.sleep(5)
+                state=next_batch(q,target,page,seen,opt['scroll'])
+                if state is None:
+                    log(停止='页面报告无更多结果',页码=page,词内新增=0)
+                    break
             count=0
             for c,j,city,path in batch:
                 if count>=opt['jd']: break
@@ -209,6 +243,7 @@ else:
     parser=argparse.ArgumentParser(description='默认离线重筛；指定关键词时用后台 Chrome 读取全国实习')
     parser.add_argument('terms',nargs='*',help='关键词，空格分隔')
     parser.add_argument('--all',action='store_true',help='运行五个默认词')
+    parser.add_argument('--scroll',action='store_true',help='仅滚动页面，不调用页面组件翻页方法')
     parser.add_argument('--limit',type=int,choices=range(1,11),default=2,help='每词批数上限')
     parser.add_argument('--jd',type=int,choices=range(0,6),default=0,help='每词最多核对几条优先/专项正文')
     opts=vars(parser.parse_args())

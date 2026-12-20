@@ -16,11 +16,12 @@ for (run,q),events in groups.items():
             continue
         batch=set(e['链接'])
         if not seen: first=batch
-        print(run,q,'批',e['批'],'新增',len(batch-seen),'累计',len(seen|batch),e['停止'])
+        print(run,q,'批',e['批'],'页码',e.get('页码','-'),'新增',len(batch-seen),'累计',len(seen|batch),e['停止'])
         seen.update(batch)
     if seen:
         latest[q]=(first,seen-first)
-        print('单次第16个：', '已读取' if len(seen)>15 else '未完成','首批后新增',len(seen-first))
+        crossed=[n for n in (16,31,46) if len(first)<n<=len(seen)]
+        print('首批已有',len(first),'本次翻页跨过',crossed,'首批后新增',len(seen-first))
 all_first=set()
 extra=set()
 for q,(first,more) in latest.items():
