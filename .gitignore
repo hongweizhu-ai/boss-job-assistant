@@ -1,0 +1,12 @@
+*.csv
+*.json
+*.jsonl
+*.tmp
+*.log
+*.xlsx
+*.docx
+*.pdf
+.env*
+.venv/
+__pycache__/
+.DS_Store
