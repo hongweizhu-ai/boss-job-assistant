@@ -38,6 +38,8 @@ def classify(title, jd=''):
         return '复核','JD 偏好 28/29 届；核对 27 届资格、实际工作地'
     if '美学相关专业' in jd:
         return '复核','偏视觉设计支持'
+    if re.search('解决方案|solution',t) and re.search('ai|大模型|智能体|agent|llm|多模态|人工智能',t):
+        return '优先','06 AI解决方案：需求拆解、方案设计与效果验证'
     if re.search('医疗|音乐|金融|医学|法律',t):
         return '复核','核对领域门槛'
     if re.search('评测|测评|评估|数据策略|数据产品|数据运营|benchmark|数据质检|多模态.*数据',t):
@@ -49,7 +51,23 @@ def classify(title, jd=''):
         if re.search('ai|agent|智能',t): return '优先','01 AI 软件与 Agent 产品'
     return '复核','需阅读 JD 确认职责'
 
+def template_for(title,level,reason,templates):
+    if level=='排除' or '疑似已联系' in reason: return ''
+    if level=='专项复核': return '具身专项，需单独撰写'
+    t=key('',title)[1:]
+    matches=[]
+    fallback=''
+    for p in templates:
+        prefix,sep,label=p.stem.partition('-')
+        if sep and prefix in ('01','02','03','04','05','06'):
+            if reason.startswith(prefix+' '): fallback=p.name
+        else:
+            keyword=key('',label if sep and prefix.isdigit() else p.stem)[1:]
+            if keyword and keyword in t: matches.append(p.name)
+    return ' / '.join(matches) or fallback
+
 def save(db, sent):
+    templates=sorted(p for p in (BASE/'打招呼语').glob('*.txt') if p.is_file() and p.stat().st_size)
     tmp = DB.with_suffix('.tmp')
     tmp.write_text(json.dumps(db,ensure_ascii=False,indent=2),encoding='utf8')
     tmp.replace(DB)
@@ -69,13 +87,14 @@ def save(db, sent):
             if level=='优先': level='复核'
             reason='旧记录，未重现；'+reason
         url='https://www.zhipin.com'+r['card'][3] if r['card'][3] else ''
-        result.append([level,c,j,city,reason,' / '.join(r['terms']),url,'有正文' if jd else '仅标题',jd])
+        result.append([level,c,j,city,reason,' / '.join(r['terms']),url,'有正文' if jd else '仅标题',jd,
+                       template_for(j,level,reason,templates)])
     result.sort(key=lambda r:['优先','专项复核','复核','排除'].index(r[0]))
     for name,items in [('候选', [r for r in result if r[0]!='排除']),('排除',[r for r in result if r[0]=='排除'])]:
         p=BASE/(name+'.csv')
         with tmp.open('w',encoding='utf-8-sig',newline='') as f:
             w=csv.writer(f)
-            w.writerow(['初筛','公司','岗位','地点','匹配依据或待核项','关键词','职位链接','证据','职位描述'])
+            w.writerow(['初筛','公司','岗位','地点','匹配依据或待核项','关键词','职位链接','证据','职位描述','本地话术模板'])
             for row in items:
                 w.writerow(["'"+v if v.lstrip().startswith(('=','+','-','@')) else v for v in row])
         tmp.replace(p)
